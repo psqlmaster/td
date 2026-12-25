@@ -1,0 +1,25 @@
+# ~/.config/td/tickets.conf - settings for td-ticket
+# Copy to ~/.config/td/tickets.conf and fill in your values.
+
+# Base URL of the ticket system (no trailing slash)
+SIMPLEONE_BASE=https://tickets.example.com
+
+# Your user record id in that system (a long numeric string, not a login)
+TD_TICKET_USER_ID=000000000000000000
+# How to render your own id in journal entries (optional)
+TD_TICKET_USER_NAME=you
+
+# Local archive root where per-ticket folders are stored
+TICKETS_DIR=/path/to/tickets
+
+# Directory of the simpleone-ticket skill (needs scripts/fetch_simpleone.py
+# exposing firefox_auth_cookie() and an optional UA constant)
+SKILL_DIR=/path/to/skills/simpleone-ticket
+
+# Optional overrides
+TD_BIN=td
+# state ids treated as terminal (not synced); names Closed/Canceled/Completed
+# are also excluded by display value
+TERMINAL_STATE_IDS=7,10,12
+# seconds to sleep between per-ticket downloads
+FETCH_PAUSE=5

@@ -179,6 +179,41 @@ To remove all active tasks (moves them to history):
 td clear
 ```
 
+## Ticket Tracking (`td ticket`)
+
+Optional module for SimpleOne-based ticket systems. The single entry point is
+`td`: the `ticket` subcommand delegates to the companion file `td-ticket`
+(Python 3, stdlib only) located next to the `td` binary or on `PATH`. Core td
+stays pure bash; `td -h` shows the section only when the module is found.
+
+```bash
+td ticket             # dashboard: active assigned tickets (colored)
+td ticket show INC…   # card summary + last journal entries (MSK time)
+td ticket open INC…   # open the ticket in the browser
+td t p                # short form of: td ticket pick
+                      # fzf picker -> show (all my tickets, incl. closed)
+td ticket pick --active   # only non-terminal states
+td ticket pick --all [--since YYYY-MM-DD]  # everyone's recent tickets
+td ticket sync        # push active tickets into the todo list,
+                      # download missing local ticket folders
+td ticket status      # what changed since last sync (new/updated/closed)
+td ticket done INC…   # pop the td task that references this ticket
+td ticket ls          # plain list, for scripting
+td ticket mine        # offline scan of the archive for your user id
+td ticket watch       # print changes until Ctrl-C (--every minutes)
+```
+
+Synced tasks are linked to the local ticket folder, so `td n` on such a task
+points straight at the cached card + journal. Nothing site-specific lives in
+the module: base URL, your user id, archive path and auth helper location go
+into `~/.config/td/tickets.conf` (see `tickets.conf.example`). Install both
+files together:
+
+```bash
+install -m 755 td        ~/.local/bin/td
+install -m 755 td-ticket ~/.local/bin/td-ticket
+```
+
 ## Configuration
 
 On the first run, `td` creates a configuration file at `~/.config/td/tdrc`. You can edit this file to change the default behavior.
