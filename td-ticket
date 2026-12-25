@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""td ticket - SimpleOne ticket tracking, companion module of td.
+
+Entry point is `td ticket ...` (td delegates here when this file sits next
+to the td binary or on PATH). Nothing site-specific is hardcoded: base URL,
+your user id, archive path and auth helper location come from
+~/.config/td/tickets.conf (see tickets.conf.example).
+
+Commands:
+  (none)            dashboard of active assigned tickets
+  ls                same list, plain output for scripting
+  show INC [-n N]   local card summary + last N journal entries
+  open INC          open the ticket in the default browser
+  pick | p          fzf picker over my tickets -> show
+  sync [--dry-run] [--no-fetch] [--force]
+                    push active tickets into the td list, download folders
+  status            diff live list vs last sync (new/updated/closed)
+  done INC          pop the td task that references this ticket number
+  mine              offline scan of the archive for your user id
+  watch [--every M] keep printing changes until Ctrl-C
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+
+CONFIG = os.path.expanduser("~/.config/td/tickets.conf")
+TD_LIST = os.path.expanduser("~/.config/td/td.lst")
+TD_RC = os.path.expanduser("~/.config/td/tdrc")
+STATE_FILE = os.path.expanduser("~/.config/td/tickets_state.json")
+
+TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(code, s):
+    return f"\033[{code}m{s}\033[0m" if TTY else str(s)
+
+
+def BOLD(s): return _c("1", s)
+def DIM(s): return _c("37", s)
+def RED(s): return _c("31", s)
+def GREEN(s): return _c("32", s)
+def YELLOW(s): return _c("33", s)
+def BLUE(s): return _c("34", s)
+def MAGENTA(s): return _c("35", s)
+def CYAN(s): return _c("36", s)
+
+
+STATE_COLORS = {
+    "assigned": CYAN, "registered": BLUE, "in progress": YELLOW,
+    "work in progress": YELLOW, "dev review": MAGENTA,
+    "information needed": BLUE, "pending": BLUE, "escalation": RED,
+    "resolved": GREEN, "closed": DIM, "canceled": DIM, "completed": DIM,
+}
+PRIO_COLORS = {"critical": RED, "high": RED, "major": RED,
+               "medium": YELLOW, "average": YELLOW, "low": DIM}
+
+
+def color_state(name):
+    fn = STATE_COLORS.get((name or "").lower(), lambda s: s)
+    return fn(name or "-")
+
+
+def color_prio(p):
+    fn = PRIO_COLORS.get((p or "").lower(), lambda s: s)
+    return fn(p or "-")
+
+
+def die(msg):
+    print(f"{RED('td ticket:')} {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_config():
+    if not os.path.exists(CONFIG):
+        die(f"no config at {CONFIG}\n  copy tickets.conf.example from the td "
+            f"repo there and fill in SIMPLEONE_BASE, TD_TICKET_USER_ID,\n"
+            f"  TICKETS_DIR, SKILL_DIR")
+    cfg = {}
+    with open(CONFIG, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+    for key in ("SIMPLEONE_BASE", "TD_TICKET_USER_ID", "TICKETS_DIR", "SKILL_DIR"):
+        if not cfg.get(key):
+            die(f"config missing {key}")
+    return cfg
+
+
+def get_auth(cfg):
+    sys.path.insert(0, os.path.join(cfg["SKILL_DIR"], "scripts"))
+    try:
+        import fetch_simpleone as fs  # site helper providing firefox_auth_cookie()
+    except ImportError as e:
+        die(f"cannot import fetch helper from {cfg['SKILL_DIR']}/scripts: {e}")
+    try:
+        res = fs.firefox_auth_cookie()
+        auth = res[0] if isinstance(res, tuple) else res
+    except Exception as e:
+        die(f"no auth cookie: {e}")
+    if not auth:
+        die("no auth cookie found - open the ticket site in Firefox and retry")
+    return fs, auth
+
+
+def list_page(fs, cfg, auth, cond, page, per_page=100):
+    url = (f"{cfg['SIMPLEONE_BASE']}/v1/list/itsm_task?view=Default&condition="
+           + urllib.parse.quote(cond) + f"&page={page}&per_page={per_page}")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": getattr(fs, "UA", "Mozilla/5.0"),
+        "Accept": "application/json", "Cookie": "auth=" + auth})
+    try:
+        body = json.loads(urllib.request.urlopen(req, timeout=60).read())
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            die(f"HTTP {e.code}: session cookie expired - open a ticket page "
+                f"in Firefox to refresh it, then retry")
+        raise
+    data = body.get("data") or {}
+    if not data.get("pagination"):
+        die("unexpected API answer (login redirect?) - refresh Firefox session")
+    return data
+
+
+def _val(it, key):
+    v = (it.get(key) or {}).get("value")
+    if isinstance(v, dict):
+        return v.get("display_value") or ""
+    return v or ""
+
+
+def fetch_tickets(fs, cfg, auth, cond):
+    out, page = [], 1
+    while True:
+        d = list_page(fs, cfg, auth, cond, page)
+        total = d["pagination"]["total"]
+        for it in d.get("items", []):
+            st = ((it.get("state") or {}).get("value")) or {}
+            out.append({
+                "number": it["number"]["value"],
+                "sys_id": str(it["sys_id"]),
+                "table": it.get("__table_name") or "itsm_task",
+                "state_id": str(st.get("database_value", "")),
+                "state": _val(it, "state"),
+                "assignee": _val(it, "assigned_user"),
+                "urgency": _val(it, "urgency"),
+                "subject": (_val(it, "subject") or "").replace("\n", " ").strip(),
+                "company": _val(it, "company"),
+                "created_at": it["sys_created_at"]["value"],
+                "updated_at": it["sys_updated_at"]["value"],
+            })
+        if not d.get("items") or page * d["pagination"]["per_page"] >= total:
+            break
+        page += 1
+        time.sleep(2)
+    return out
+
+
+def fetch_assigned(fs, cfg, auth):
+    cond = f"assigned_user={cfg['TD_TICKET_USER_ID']}"
+    out = fetch_tickets(fs, cfg, auth, cond)
+    if len(out) >= 5000:  # an ignored filter would return the whole instance
+        die(f"filter seems ignored (got {len(out)} rows); check TD_TICKET_USER_ID")
+    return out
+
+
+def is_active(t, terminal_ids):
+    return t["state_id"] not in terminal_ids and t["state"] not in (
+        "Closed", "Canceled", "Completed")
+
+
+def active_tickets(cfg):
+    fs, auth = get_auth(cfg)
+    terminal = set(filter(None, cfg.get("TERMINAL_STATE_IDS", "7,10,12").split(",")))
+    return [t for t in fetch_assigned(fs, cfg, auth) if is_active(t, terminal)]
+
+
+def short_dt(s):
+    return s[5:16] if s and len(s) >= 16 else s
+
+
+def dt_msk(cfg, s):
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S") + timedelta(
+            hours=float(cfg.get("TZ_OFFSET_HOURS", "3")))
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return s
+
+
+def ticket_url(cfg, t):
+    return f"{cfg['SIMPLEONE_BASE']}/record/{t['table']}/{t['sys_id']}"
+
+
+def print_row(cfg, t, width):
+    t = {**t, "updated_at": dt_msk(cfg, t["updated_at"])}
+    subj = t["subject"]
+    prefix_len = 2 + 19 + 15 + 9 + 21
+    avail = max(20, width - prefix_len)
+    if len(subj) > avail:
+        subj = subj[:avail - 1] + "…"
+    print(f"  {pad(BOLD(t['number']), 19)}{pad(color_state(t['state']), 15)}"
+          f"{pad(color_prio(t['urgency']), 9)}{pad(DIM(short_dt(t['updated_at'])), 21)}{subj}")
+
+
+def pad(s, n):
+    # pad that keeps ANSI codes out of the width calculation
+    plain = re.sub(r"\033\[[0-9;]*m", "", s)
+    return s + " " * max(0, n - len(plain))
+
+
+def cmd_dashboard(cfg, args):
+    ts = sorted(active_tickets(cfg), key=lambda x: x["updated_at"], reverse=True)
+    w = shutil.get_terminal_size((100, 24)).columns
+    print(f"\n{BOLD('Active tickets')} - {len(ts)} assigned to you\n")
+    if not ts:
+        print(f"  {GREEN('nothing active. nice.')}\n")
+        return
+    for t in ts:
+        print_row(cfg, t, w)
+    print(f"\n{DIM('  td ticket show INC…   card + last journal entries')}\n"
+          f"{DIM('  td ticket sync        push these into the todo list')}\n"
+          f"{DIM('  td ticket status      what changed since last sync')}\n"
+          f"{DIM('  td ticket pick        interactive picker (fzf)')}")
+
+
+def cmd_ls(cfg, args):
+    ts = sorted(active_tickets(cfg), key=lambda x: x["updated_at"], reverse=True)
+    for t in ts:
+        print(f"{t['number']}\t{t['state']}\t{t['urgency']}\t{t['updated_at']}\t{t['subject']}")
+
+
+def parse_md(path):
+    fields, journal, src = {}, [], ""
+    section = None
+    cur = None
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if line.startswith("Источник:"):
+            src = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("## "):
+            section = line[3:].strip()
+            continue
+        m = re.match(r"^### (.+)$", line)
+        if m and section and section.startswith("Поля"):
+            cur = (m.group(1).strip(), [])
+            fields[cur[0]] = cur[1]
+        elif m and section and section.startswith("Журнал"):
+            cur = (m.group(1).strip(), [])
+            journal.append(cur)
+        elif line.strip() and cur is not None:
+            cur[1].append(line.strip())
+    return fields, journal, src
+
+
+def cmd_show(cfg, args):
+    num = args.number.upper()
+    tdir = os.path.join(cfg["TICKETS_DIR"], num)
+    md = os.path.join(tdir, f"ticket_{num}.md")
+    if not os.path.isfile(md):
+        print(f"{DIM('no local copy, fetching…')}")
+        fs, auth = get_auth(cfg)
+        d = list_page(fs, cfg, auth, f"numberSTARTSWITH{num}", 1, per_page=5)
+        items = [i for i in d.get("items", []) if i["number"]["value"] == num]
+        if not items:
+            die(f"{num} not found via API and no local copy")
+        it = items[0]
+        ensure_local(cfg, {"number": num, "sys_id": str(it["sys_id"]),
+                           "table": it.get("__table_name") or "itsm_task"})
+    if not os.path.isfile(md):
+        die(f"fetch failed - no {md}")
+    fields, journal, src = parse_md(md)
+
+    def f(name):
+        v = fields.get(name) or ["-"]
+        return v[0]
+
+    def fmt_time_spent(v):
+        try:
+            h = int(float(v)) / 3600000.0
+            return f"{h:g} h"
+        except (ValueError, TypeError):
+            return v
+
+    def msk(ts):
+        try:
+            return dt_msk(cfg, ts)
+        except ValueError:
+            return ts
+
+    print(f"\n{BOLD(num)}  {fields.get('Subject', ['-'])[0]}")
+    print(f"  {DIM('state')}     {color_state(f('State'))}"
+          f"   {DIM('prio')} {color_prio(f('Priority'))}"
+          f"   {DIM('time spent')} {fmt_time_spent(f('Time Spent'))}")
+    print(f"  {DIM('company')}   {f('Company')}")
+    print(f"  {DIM('group')}     {f('Assignment Group')}"
+          f"   {DIM('assignee')} {f('Assigned User')}")
+    print(f"  {DIM('created')}   {f('Created at')}"
+          f"   {DIM('installation')} {f('Installation')}")
+    print(f"  {DIM('local')}     {tdir}")
+    if src:
+        print(f"  {DIM('url')}       {src}")
+    n = args.entries
+    if journal and n > 0:
+        uid = cfg["TD_TICKET_USER_ID"]
+        uname = cfg.get("TD_TICKET_USER_NAME", "you")
+        print(f"\n{BOLD(f'Last {min(n, len(journal))} journal entries')} "
+              f"{DIM(f'(of {len(journal)})')}\n")
+        for head, body in journal[-n:]:
+            m = re.match(r"^(\S+ \S+) - (.+?) \((.+)\)$", head)
+            ts, kind, author = (m.group(1), m.group(2), m.group(3)) if m else ("", head, "")
+            if ts:
+                ts = msk(ts)
+            if author == uid:
+                author = GREEN(uname)
+            print(f"  {BOLD(ts)} {DIM('-')} {kind} {DIM('(' + str(author) + ')')}"
+                  if m else f"  {BOLD(head)}")
+            for bl in body[:args.lines]:
+                print(f"    {bl[:200]}")
+            print()
+
+
+def ensure_local(cfg, ticket):
+    tdir = os.path.join(cfg["TICKETS_DIR"], ticket["number"])
+    if os.path.isfile(os.path.join(tdir, f"ticket_{ticket['number']}.md")):
+        return True
+    script = os.path.join(cfg["SKILL_DIR"], "scripts", "fetch_simpleone.py")
+    url = f"{cfg['SIMPLEONE_BASE']}/record/{ticket['table']}/{ticket['sys_id']}"
+    print(f"  {DIM('downloading ' + ticket['number'] + ' …')}")
+    r = subprocess.run([sys.executable, script, url, "--table", ticket["table"],
+                        "--out", cfg["TICKETS_DIR"]], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"  {RED('FAIL')} fetch {ticket['number']}: {(r.stderr or r.stdout).strip()[-300:]}")
+        return False
+    time.sleep(float(cfg.get("FETCH_PAUSE", "5")))
+    return True
+
+
+def td_existing_tasks():
+    nums = set()
+    if os.path.exists(TD_LIST):
+        with open(TD_LIST, encoding="utf-8") as f:
+            for line in f:
+                m = re.search(r"\b([A-Z]+[0-9]{6,})\b", line)
+                if m:
+                    nums.add(m.group(1))
+    return nums
+
+
+def td_push(cfg, ticket):
+    tdir = os.path.join(cfg["TICKETS_DIR"], ticket["number"])
+    md = os.path.join(tdir, f"ticket_{ticket['number']}.md")
+    msg = f"{ticket['number']}: {ticket['subject']} [{ticket['state']}]"
+    if ticket["company"]:
+        msg += f" ({ticket['company']})"
+    td_bin = cfg.get("TD_BIN", "td")
+    args = [td_bin] + ([md] if os.path.isfile(md) else []) + [msg]
+    r = subprocess.run(args, cwd=tdir if os.path.isdir(tdir) else os.getcwd(),
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"  {RED('FAIL')} td push {ticket['number']}: "
+              f"{r.stderr.strip() or r.stdout.strip()}")
+        return False
+    print(f"  {GREEN('+')} {msg}")
+    return True
+
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def cmd_sync(cfg, args):
+    fs, auth = get_auth(cfg)
+    terminal = set(filter(None, cfg.get("TERMINAL_STATE_IDS", "7,10,12").split(",")))
+    tickets = fetch_assigned(fs, cfg, auth)
+    active = [t for t in tickets if is_active(t, terminal)]
+    print(f"{BOLD('assigned')} {len(tickets)}, {BOLD('active')} {len(active)}")
+    have = td_existing_tasks()
+    state = load_state()
+    pushed = 0
+    for t in sorted(active, key=lambda x: x["updated_at"], reverse=True):
+        if t["number"] in have and not args.force:
+            continue
+        print(f"{t['number']} [{color_state(t['state'])}] {t['subject'][:60]}")
+        if args.dry_run:
+            pushed += 1
+            continue
+        if not args.no_fetch:
+            ensure_local(cfg, t)
+        if td_push(cfg, t):
+            have.add(t["number"])
+            pushed += 1
+        state[t["number"]] = {"updated_at": t["updated_at"], "state": t["state"],
+                              "sys_id": t["sys_id"], "table": t["table"]}
+    if not args.dry_run:
+        save_state(state)
+    print(f"new tasks: {pushed}" + (f" {DIM('(dry-run, nothing written)')}" if args.dry_run else ""))
+
+
+def cmd_status(cfg, args):
+    fs, auth = get_auth(cfg)
+    terminal = set(filter(None, cfg.get("TERMINAL_STATE_IDS", "7,10,12").split(",")))
+    tickets = {t["number"]: t for t in fetch_assigned(fs, cfg, auth)}
+    active = {n: t for n, t in tickets.items() if is_active(t, terminal)}
+    state = load_state()
+    new = [n for n in active if n not in state]
+    closed = [n for n in state if n in tickets and n not in active]
+    gone = [n for n in state if n not in tickets]
+    updated = [n for n, t in active.items()
+               if n in state and state[n].get("updated_at") != t["updated_at"]]
+    print(f"{BOLD('active now')}: {len(active)}")
+    for n in sorted(new):
+        print(f"  {GREEN('NEW')}     {n} [{color_state(active[n]['state'])}] "
+              f"{active[n]['subject'][:60]}")
+    for n in sorted(updated):
+        print(f"  {YELLOW('UPDATED')} {n} [{color_state(active[n]['state'])}] "
+              f"{DIM(state[n].get('updated_at') + ' -> ' + active[n]['updated_at'])}")
+    for n in sorted(closed):
+        print(f"  {DIM('CLOSED')}  {n} -> td ticket done {n}")
+    for n in sorted(gone):
+        print(f"  {DIM('UNASSIGNED')} {n} (no longer assigned to you)")
+    have = td_existing_tasks()
+    stale = sorted(n for n in have if n not in active)
+    if stale:
+        print(f"{BOLD('td tasks with no active ticket')} {DIM('(check before removing)')}:")
+        for n in stale:
+            print(f"  {n}")
+    if not args.dry_run:
+        save_state({n: {"updated_at": t["updated_at"], "state": t["state"],
+                        "sys_id": t["sys_id"], "table": t["table"]}
+                    for n, t in active.items()})
+
+
+def cmd_mine(cfg, args):
+    root = cfg["TICKETS_DIR"]
+    uid = cfg["TD_TICKET_USER_ID"]
+    idx = {}
+    idx_file = os.path.join(root, "history_index.tsv")
+    if os.path.exists(idx_file):
+        with open(idx_file, encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if len(p) > 8:
+                    idx[p[0]] = (p[2], p[8])
+    hits = []
+    for d in sorted(os.listdir(root)):
+        jp = os.path.join(root, d, "journal_raw.json")
+        if d[:3] in ("INC", "REQ", "SRV") and os.path.isfile(jp):
+            with open(jp, encoding="utf-8", errors="replace") as f:
+                if uid in f.read():
+                    hits.append(d)
+    print(f"archive tickets where your id appears: {BOLD(str(len(hits)))}")
+    for n in hits:
+        st, subj = idx.get(n, ("?", ""))
+        print(f"  {BOLD(n)} [{color_state(st)}] {subj[:70]}")
+
+
+def cmd_open(cfg, args):
+    num = args.number.upper()
+    state = load_state()
+    if num in state:
+        t = {"number": num, "sys_id": state[num]["sys_id"],
+             "table": state[num].get("table", "itsm_task")}
+    else:
+        fs, auth = get_auth(cfg)
+        d = list_page(fs, cfg, auth, f"numberSTARTSWITH{num}", 1, per_page=5)
+        items = [i for i in d.get("items", []) if i["number"]["value"] == num]
+        if not items:
+            die(f"{num} not found")
+        it = items[0]
+        t = {"number": num, "sys_id": str(it["sys_id"]),
+             "table": it.get("__table_name") or "itsm_task"}
+    url = ticket_url(cfg, t)
+    print(url)
+    subprocess.run(["xdg-open", url], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def td_display_id_for_number(num):
+    """Map a ticket number to its td display ID (respects LIST_ORDER)."""
+    if not os.path.exists(TD_LIST):
+        return None
+    with open(TD_LIST, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    total = len(lines)
+    order = "asc"
+    if os.path.exists(TD_RC):
+        m = re.search(r"^LIST_ORDER=(\w+)", open(TD_RC).read(), re.M)
+        if m:
+            order = m.group(1).lower()
+    for i, line in enumerate(lines, 1):
+        if re.search(rf"\b{num}\b", line):
+            return (total - i + 1) if order == "desc" else i
+    return None
+
+
+def cmd_done(cfg, args):
+    num = args.number.upper()
+    tid = td_display_id_for_number(num)
+    if tid is None:
+        die(f"no td task references {num}")
+    r = subprocess.run([cfg.get("TD_BIN", "td"), "n", str(tid)], text=True,
+                       capture_output=True)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
+
+
+def cmd_pick(cfg, args):
+    # scope: default = all my tickets (active + closed);
+    # --active restricts to non-terminal states;
+    # --all queries every recent ticket in the instance (--since bounds it)
+    if not shutil.which("fzf"):
+        die("pick requires fzf")
+    if not sys.stdin.isatty():
+        die("pick needs a terminal")
+    fs, auth = get_auth(cfg)
+    terminal = set(filter(None, cfg.get("TERMINAL_STATE_IDS", "7,10,12").split(",")))
+    if args.all:
+        since = args.since or (datetime.now() - timedelta(days=30)
+                               ).strftime("%Y-%m-%d 00:00:00")
+        print(f"{DIM('loading all tickets created since ' + since[:10] + ' …')}")
+        ts = fetch_tickets(fs, cfg, auth, f"sys_created_at>={since}")
+    else:
+        ts = fetch_assigned(fs, cfg, auth)
+    if args.active:
+        ts = [t for t in ts if is_active(t, terminal)]
+    ts.sort(key=lambda x: x["updated_at"], reverse=True)
+    if not ts:
+        print("no tickets matched")
+        return
+    lines = []
+    for t in ts:
+        cols = [pad(BOLD(t["number"]), 12), pad(color_state(t["state"]), 18),
+                pad(DIM(short_dt(t["updated_at"])), 13)]
+        if args.all:
+            cols.append(pad(t["assignee"] or "-", 22))
+        lines.append("  " + "".join(cols) + t["subject"])
+    header = f" num         {'state':<17}{'updated':<12}" + (f"{'assignee':<21}" if args.all else "") + "subject"
+    p = subprocess.run(["fzf", "--ansi", "--height", "50%", "--reverse",
+                        "--prompt", "ticket> ", "--header", BOLD(header)],
+                       input="\n".join(lines) + "\n", text=True, capture_output=True)
+    if p.returncode != 0 or not p.stdout.strip():
+        return
+    num = re.sub(r"\033\[[0-9;]*m", "", p.stdout).split()[0]
+
+    class A:
+        pass
+    a = A()
+    a.number, a.entries, a.lines = num, 5, 8
+    cmd_show(cfg, a)
+
+
+def cmd_watch(cfg, args):
+    prev = {}
+    print(f"watching every {args.every} min, Ctrl-C to stop")
+    while True:
+        try:
+            ts = active_tickets(cfg)
+            cur = {t["number"]: (t["state"], t["updated_at"]) for t in ts}
+            for n, v in cur.items():
+                if n not in prev:
+                    print(f"\a{GREEN('NEW')} {n} [{v[0]}]", flush=True)
+                elif prev[n] != v:
+                    print(f"\a{YELLOW('CHG ')} {n} {prev[n][0]} -> {v[0]} "
+                          f"{DIM(v[1])}", flush=True)
+            for n in prev:
+                if n not in cur:
+                    print(f"\a{DIM('GONE')} {n}", flush=True)
+            prev = cur
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(f"{RED('cycle failed')}: {e}", flush=True)
+        time.sleep(args.every * 60)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="td ticket", add_help=True,
+                                 description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("ls", help="plain list of active tickets")
+    p = sub.add_parser("show", help="card summary + recent journal entries")
+    p.add_argument("number")
+    p.add_argument("-n", "--entries", type=int, default=5)
+    p.add_argument("--lines", type=int, default=8, help="max lines per entry")
+    p = sub.add_parser("open", help="open ticket in the browser")
+    p.add_argument("number")
+    p = sub.add_parser("pick", aliases=["p"],
+                       help="fzf picker -> show (default: all my tickets)")
+    p.add_argument("--active", action="store_true", help="only non-terminal states")
+    p.add_argument("--all", action="store_true",
+                   help="every recent ticket in the instance, not just mine")
+    p.add_argument("--since", metavar="YYYY-MM-DD",
+                   help="with --all: creation date floor (default: 30 days ago)")
+    p = sub.add_parser("sync", help="push active tickets into the td list")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-fetch", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("status", help="diff live list vs last sync")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("done", help="pop the td task for a ticket number")
+    p.add_argument("number")
+    sub.add_parser("mine", help="offline: archive tickets involving your id")
+    p = sub.add_parser("watch", help="print changes until Ctrl-C")
+    p.add_argument("--every", type=float, default=15, help="minutes (default 15)")
+    args = ap.parse_args()
+    cfg = load_config()
+    if args.cmd in (None, "dash", "dashboard"):
+        cmd_dashboard(cfg, args)
+    else:
+        {"ls": cmd_ls, "show": cmd_show, "open": cmd_open,
+         "pick": cmd_pick, "p": cmd_pick,
+         "sync": cmd_sync, "status": cmd_status, "done": cmd_done,
+         "mine": cmd_mine, "watch": cmd_watch}[args.cmd](cfg, args)
+
+
+if __name__ == "__main__":
+    main()

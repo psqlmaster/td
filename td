@@ -20,7 +20,7 @@ BLUE=$'\e[34m'
 GREEN=$'\e[32m'
 YELLOW=$'\e[33m'
 RED=$'\e[31m'
-GRAY=$'\e[90m'
+GRAY=$'\e[37m'
 CYAN=$'\e[36m'
 MAGENTA=$'\e[35m'
 
@@ -31,8 +31,20 @@ PROJECTS_ONLY=false
 QUEUE_MODE=lifo
 LIST_ORDER=desc
 
+function find_td_ticket {
+    # locate the td-ticket companion module: next to this script, then PATH
+    local self dir cand
+    self="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+    dir="$(dirname "$self")"
+    for cand in "${dir}/td-ticket" "$(dirname "$0")/td-ticket"; do
+        if [[ -x "$cand" ]]; then echo "$cand"; return 0; fi
+    done
+    command -v td-ticket 2>/dev/null && return 0
+    return 1
+}
+
 function show_help {
-    printf "%s%s - Minimal, context-aware todo list manager %s%s%s\n" "$BOLD" "$CYAN" "$GRAY" "v1.6.6" "$NC"
+    printf "%s%s - Minimal, context-aware todo list manager %s%s%s\n" "$BOLD" "$CYAN" "$GRAY" "v1.7.0" "$NC"
     printf "%sCopyright (c) 2026, Alexander Shcheglov @sqlmaster%s\n\n" "$GRAY" "$NC"
 
     printf "%s%sUSAGE:%s\n" "$YELLOW" "$BOLD" "$NC"
@@ -64,7 +76,17 @@ function show_help {
     printf "    ${BLUE}%-18s${NC} ${GRAY}%-10s${NC} %s\n" "PRESERVE_QUEUE" "true|false" "Don't delete task when popping"
     printf "    ${BLUE}%-18s${NC} ${GRAY}%-10s${NC} %s\n" "PROJECTS_ONLY" "true|false" "Filter by current directory"
     printf "    ${BLUE}%-18s${NC} ${GRAY}%-10s${NC} %s\n" "DEFAULT_ACTION" "list|help" "Action when no args provided"
-    
+
+    local _tt
+    if _tt=$(find_td_ticket); then
+        printf "\n%s%sTICKET TRACKING:%s\n" "$YELLOW" "$BOLD" "$NC"
+        printf "  ${GREEN}%-18s${NC} %s\n" "t, ticket"          "Dashboard of active assigned tickets"
+        printf "  ${GREEN}%-18s${NC} %s\n" "t, ticket show INC" "Card summary + recent journal entries"
+        printf "  ${GREEN}%-18s${NC} %s\n" "t, ticket pick | p" "fzf picker -> show ${GRAY}(--active, --all [--since])${NC}"
+        printf "  ${GREEN}%-18s${NC} %s\n" "t, ticket sync"     "Push active tickets into the list"
+        printf "  ${GREEN}%-18s${NC} %s\n" "t, ticket status"   "What changed since last sync ${GRAY}(also: ls/open/pick/done/mine/watch)${NC}"
+    fi
+
     printf "\n"
 }
 
@@ -562,6 +584,10 @@ case "$CMD" in
         ;;
     b|bak|backup)
         backup_data
+        ;;
+    t|ticket)
+        _tt="$(find_td_ticket)" || { echo -e "${RED}Error:${NC} td-ticket module not found next to td or in PATH"; exit 1; }
+        exec "$_tt" "$@"
         ;;
     here|.)
         # Determine current context (directory)
